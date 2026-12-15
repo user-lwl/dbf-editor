@@ -1,0 +1,32 @@
+# Python 字节码与缓存
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 虚拟环境
+.venv/
+venv/
+env/
+
+# PyInstaller 构建产物
+build/
+dist/
+
+# 日志与临时文件
+*.log
+*.tmp
+*.bak
+*.swp
+.uploads/
+.screenshots/
+
+# 编辑器与系统文件
+.idea/
+.vscode/
+.trae/
+Thumbs.db
+Desktop.ini
+.DS_Store
