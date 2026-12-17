@@ -80,6 +80,7 @@ tests/              单元测试
 resources/          图标与版本资源（app.ico、version_info.txt）
 main.py             程序入口
 DbfEditor.spec      PyInstaller 打包配置
+LICENSE             MIT 许可证
 ```
 
 ## 说明
@@ -87,6 +88,12 @@ DbfEditor.spec      PyInstaller 打包配置
 - 作者：user-lwl
 - 主页：https://www.user-lwl.cn/
 - GitHub：https://github.com/user-lwl
+
+## 许可证
+
+本项目基于 [MIT 许可证](LICENSE) 开源，可自由使用、修改、分发，保留版权声明即可。
+
+Copyright © 2026 user-lwl
 
 ## 版本与更新日志
 
