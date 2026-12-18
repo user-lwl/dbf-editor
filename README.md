@@ -80,7 +80,7 @@ tests/              单元测试
 resources/          图标与版本资源（app.ico、version_info.txt）
 main.py             程序入口
 DbfEditor.spec      PyInstaller 打包配置
-LICENSE             MIT 许可证
+LICENSE             GPLv3 许可证
 ```
 
 ## 说明
@@ -91,13 +91,23 @@ LICENSE             MIT 许可证
 
 ## 许可证
 
-本项目基于 [MIT 许可证](LICENSE) 开源，可自由使用、修改、分发，保留版权声明即可。
+本项目基于 [GNU 通用公共许可证第三版（GPLv3）](LICENSE) 开源：可自由使用、修改与分发，分发衍生作品时需同样以 GPLv3 授权并提供对应源码。
+
+本许可证仅授予著作权层面的使用许可，不授予任何商标使用权。
+
+项目依赖的 PyQt5 同样以 GPLv3 发布，与本项目的授权保持一致。
 
 Copyright © 2026 user-lwl
 
 ## 版本与更新日志
 
-当前版本：**V2.1.1**
+当前版本：**V2.1.2**
+
+### V2.1.2
+
+- 项目许可证由 MIT 变更为 GNU GPL v3，与依赖的 PyQt5（GPLv3）保持一致
+- README 补充商标使用说明：许可证仅授予著作权层面的许可，不授予商标使用权
+- 版本信息、关于页版本号同步更新为 2.1.2
 
 ### V2.1.1
 

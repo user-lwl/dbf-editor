@@ -80,7 +80,7 @@ class MainWindow(QMainWindow):
     @Date 2026-12-14 17:12
     """
 
-    VERSION = "2.1.1"
+    VERSION = "2.1.2"
 
     def __init__(self, startup_path: str | None = None) -> None:
         """

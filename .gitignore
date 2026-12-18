@@ -23,6 +23,9 @@ dist/
 .uploads/
 .screenshots/
 
+# 本地文章与封面素材（仅本地使用，不入库）
+articles/
+
 # 编辑器与系统文件
 .idea/
 .vscode/
