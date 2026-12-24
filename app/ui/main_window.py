@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import os
+import time
 
 from PyQt5.QtCore import QSettings, QSize, Qt, QTimer
 from PyQt5.QtGui import QKeySequence
@@ -44,6 +45,18 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from ..cdx_engine import (
+    INDEXABLE_TYPES,
+    CdxError,
+    CdxIndexSpec,
+    CdxTag,
+    build_cdx,
+    delete_cdx,
+    find_cdx,
+    read_tags,
+    spec_from_tag,
+    specs_from_tags,
+)
 from ..codepages import ENCODING_CHOICES
 from ..dbf_engine import (
     DbfError,
@@ -57,6 +70,7 @@ from .dialogs import (
     AboutDialog,
     ExportDialog,
     FieldTable,
+    IndexDialog,
     MemoDialog,
     NewTableDialog,
     ToolsDialog,
@@ -80,7 +94,7 @@ class MainWindow(QMainWindow):
     @Date 2026-12-14 17:12
     """
 
-    VERSION = "2.1.2"
+    VERSION = "2.2.0"
 
     def __init__(self, startup_path: str | None = None) -> None:
         """
@@ -100,6 +114,8 @@ class MainWindow(QMainWindow):
         self.bridge_dirty = True
         self._sql_columns: list[str] = []
         self._sql_rows: list[list] = []
+        # 索引页当前展示的索引标签（供编辑 / 删除时定位）
+        self._index_tags: list[CdxTag] = []
         self._loading = False
         # 打开文件期间为 True，防止用户重复点击触发多次加载
         self._opening = False
@@ -395,11 +411,24 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self._build_data_tab(), "数据浏览")
         self.tabs.addTab(self._build_sql_tab(), "SQL 查询")
         self.tabs.addTab(self._build_structure_tab(), "表结构")
-        # 切换标签页时收起 SQL 补全弹框，避免弹框残留在其他页面上方
-        self.tabs.currentChanged.connect(
-            lambda _index: self.sql_editor.completer.popup().hide())
+        self.index_page = self._build_index_tab()
+        self.tabs.addTab(self.index_page, "索引")
+        # 切换标签页时收起 SQL 补全弹框，并刷新索引页信息
+        self.tabs.currentChanged.connect(self._on_tab_changed)
         layout.addWidget(self.tabs, 1)
         return container
+
+    def _on_tab_changed(self, index: int) -> None:
+        """
+        标签页切换处理：收起 SQL 补全弹框，进入索引页时重新读取索引信息。
+
+        @param index 当前标签页序号
+        @author user-lwl
+        @Date 2026-12-24 11:44
+        """
+        self.sql_editor.completer.popup().hide()
+        if self.tabs.widget(index) is getattr(self, "index_page", None):
+            self._refresh_index_tab()
 
     def _build_data_tab(self) -> QWidget:
         """
@@ -620,6 +649,79 @@ class MainWindow(QMainWindow):
             actions.addWidget(button)
         actions.addStretch(1)
         actions.addWidget(self.struct_save_btn)
+        layout.addLayout(actions)
+        return page
+
+    def _build_index_tab(self) -> QWidget:
+        """
+        构建索引标签页：查看与简化编辑当前表的 .cdx 复合索引。
+
+        索引只保存「排序后的记录号」，用于加速查询与排序，不参与数据本身；
+        这里用「字段 + 唯一 + 忽略空值」替代 VFP 的 INDEX ON / TAG / FOR 语句，
+        保存时整体重建索引文件并自动备份原文件。
+
+        @return 标签页部件
+        @author user-lwl
+        @Date 2026-12-24 11:30
+        """
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(scaled(10), scaled(10), scaled(10), scaled(10))
+        layout.setSpacing(8)
+
+        tip = QLabel("索引（.cdx）保存的是排好序的记录号，用来加速查询与排序，"
+                     "不会改动表里的数据。双击某一行即可修改该索引；"
+                     "保存时会重建整个索引文件，原文件自动备份为 .cdx.bak。")
+        tip.setProperty("role", "hint")
+        tip.setWordWrap(True)
+        layout.addWidget(tip)
+
+        # 状态行：索引文件名、标签数量、过期提示（整行左对齐，避免长文本在右侧挤成窄列）
+        self.index_title = QLabel("")
+        self.index_title.setProperty("role", "hint")
+        self.index_title.setWordWrap(True)
+        layout.addWidget(self.index_title)
+
+        self.index_table = QTableWidget(0, 5)
+        self.index_table.setHorizontalHeaderLabels(
+            ["索引名", "排序字段 / 表达式", "顺序", "唯一", "索引条目数"])
+        self.index_table.verticalHeader().setVisible(False)
+        self.index_table.verticalHeader().setDefaultSectionSize(scaled(28))
+        self.index_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.index_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.index_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.index_table.setAlternatingRowColors(True)
+        header = self.index_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.Fixed)
+        header.setSectionResizeMode(1, QHeaderView.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        self.index_table.setColumnWidth(0, scaled(130))
+        self.index_table.doubleClicked.connect(lambda _index: self._edit_index())
+        layout.addWidget(self.index_table, 1)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(6)
+        self.index_add_btn = QPushButton("新建索引")
+        self.index_add_btn.setProperty("accent", True)
+        self.index_add_btn.setToolTip("为字段建立索引，加快按该字段查找与排序")
+        self.index_add_btn.clicked.connect(self._new_index)
+        self.index_edit_btn = QPushButton("编辑")
+        self.index_edit_btn.clicked.connect(self._edit_index)
+        self.index_remove_btn = QPushButton("删除")
+        self.index_remove_btn.setProperty("danger", True)
+        self.index_remove_btn.clicked.connect(self._delete_index)
+        self.index_rebuild_btn = QPushButton("重建索引")
+        self.index_rebuild_btn.setToolTip("按当前数据重新生成索引（增删改记录后使用）")
+        self.index_rebuild_btn.clicked.connect(self._rebuild_index)
+        self.index_refresh_btn = QPushButton("刷新")
+        self.index_refresh_btn.clicked.connect(self._refresh_index_tab)
+        for button in (self.index_add_btn, self.index_edit_btn,
+                       self.index_remove_btn, self.index_rebuild_btn,
+                       self.index_refresh_btn):
+            actions.addWidget(button)
+        actions.addStretch(1)
         layout.addLayout(actions)
         return page
 
@@ -998,6 +1100,7 @@ class MainWindow(QMainWindow):
         self.model.set_table(table)
         self._refresh_header()
         self._refresh_structure_tab()
+        self._refresh_index_tab()
         self._sync_encoding_combo()
         self._load_sql_editor_sample()
         self._refresh_sql_candidates()
@@ -1075,6 +1178,7 @@ class MainWindow(QMainWindow):
             self._loading = False
         self._refresh_header()
         self._refresh_structure_tab()
+        self._refresh_index_tab()
         self._update_actions_state()
         self.statusBar().showMessage("已关闭当前文件", 3000)
 
@@ -1176,6 +1280,336 @@ class MainWindow(QMainWindow):
             f"{nullable_text} · 记录长度 {self.table.record_length} 字节"
         )
 
+    # -------------------------------------------------- 索引管理
+    def _refresh_index_tab(self) -> None:
+        """
+        刷新索引页：列出索引文件中的全部标签，并给出状态与过期提示。
+
+        @author user-lwl
+        @Date 2026-12-24 11:50
+        """
+        self._index_tags = []
+        self.index_table.setRowCount(0)
+        has_table = self.table is not None and bool(self.current_path)
+        path = find_cdx(self.current_path) if has_table else None
+        tags: list[CdxTag] = []
+        error = ""
+        if path:
+            try:
+                tags = read_tags(path)
+            except CdxError as exc:
+                error = str(exc)
+        self._index_tags = tags
+
+        for tag in tags:
+            row = self.index_table.rowCount()
+            self.index_table.insertRow(row)
+            spec = spec_from_tag(tag)
+            field_text = spec.key_expr if spec else (tag.key_expr or "（空表达式）")
+            values = [tag.name, field_text, tag.order_text,
+                      "是" if tag.unique else "否", str(tag.entry_count)]
+            note = "" if spec else (
+                "该索引使用了复合表达式、多字段键或降序，编辑器暂不支持修改；"
+                "重建索引时会被移除（原 .cdx 会自动备份）。")
+            for column, text in enumerate(values):
+                item = QTableWidgetItem(text)
+                if column in (2, 3):
+                    item.setTextAlignment(Qt.AlignCenter)
+                elif column == 4:
+                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                if note:
+                    item.setToolTip(note)
+                self.index_table.setItem(row, column, item)
+
+        if not has_table:
+            self.index_title.setText("打开 DBF 文件后可查看与编辑索引")
+            self.index_title.setToolTip("")
+        elif not path:
+            self.index_title.setText("当前文件没有索引文件（.cdx），点「新建索引」即可创建")
+            self.index_title.setToolTip("")
+        elif error:
+            self.index_title.setText(f"无法读取索引文件：{error}")
+            self.index_title.setToolTip("")
+        else:
+            parts = [f"{os.path.basename(path)} · {len(tags)} 个索引标签"]
+            if self._index_stale(path):
+                parts.append("索引可能已过期（数据比索引新），建议点「重建索引」")
+            self.index_title.setText(" · ".join(parts))
+            self.index_title.setToolTip(path)
+        self._update_index_buttons()
+
+    def _index_stale(self, cdx_path: str) -> bool:
+        """
+        判断索引是否比数据文件旧（数据改动后索引需要重建）。
+
+        @param cdx_path 索引文件路径
+        @return True 表示索引可能已过期
+        @author user-lwl
+        @Date 2026-12-24 11:54
+        """
+        try:
+            return os.path.getmtime(cdx_path) < os.path.getmtime(self.current_path)
+        except OSError:
+            return False
+
+    def _update_index_buttons(self) -> None:
+        """
+        按当前文件是否可写、是否存在索引，刷新索引页按钮的可用状态。
+
+        @author user-lwl
+        @Date 2026-12-24 11:56
+        """
+        has_table = self.table is not None and bool(self.current_path)
+        editable = bool(has_table and self.table.writable)
+        has_tags = bool(self._index_tags)
+        self.index_add_btn.setEnabled(editable)
+        self.index_add_btn.setToolTip(
+            "当前文件为只读（可能被其它程序占用），无法修改索引"
+            if has_table and not editable else
+            "为字段建立索引，加快按该字段查找与排序")
+        for widget in (self.index_edit_btn, self.index_remove_btn,
+                       self.index_rebuild_btn):
+            widget.setEnabled(editable and has_tags)
+        self.index_refresh_btn.setEnabled(has_table)
+
+    def _indexable_fields(self) -> list[DbfField]:
+        """
+        当前表可用于建立索引的字段列表（排除备注、通用等变长类型）。
+
+        @return 字段列表
+        @author user-lwl
+        @Date 2026-12-24 11:58
+        """
+        if not self.table:
+            return []
+        return [field for field in self.table.fields
+                if field.type != "0" and field.type in INDEXABLE_TYPES]
+
+    def _collect_index_specs(self) -> tuple[list[CdxIndexSpec], list[CdxTag]]:
+        """
+        把当前索引标签还原成简化定义。
+
+        @return (可编辑的定义列表, 无法还原的标签列表)
+        @author user-lwl
+        @Date 2026-12-24 12:00
+        """
+        return specs_from_tags(self._index_tags)
+
+    def _selected_index_tag(self) -> CdxTag | None:
+        """
+        当前表格中选中的索引标签。
+
+        @return 标签对象，未选中时返回 None
+        @author user-lwl
+        @Date 2026-12-24 12:02
+        """
+        row = self.index_table.currentRow()
+        if row < 0 or row >= len(self._index_tags):
+            return None
+        return self._index_tags[row]
+
+    def _new_index(self) -> None:
+        """
+        新建索引标签：通过简化对话框选择字段与选项后重建索引文件。
+
+        @author user-lwl
+        @Date 2026-12-24 12:04
+        """
+        if not self.table or not self.current_path:
+            return
+        if not self.table.writable:
+            QMessageBox.information(self, "索引", "当前文件为只读，无法修改索引")
+            return
+        fields = self._indexable_fields()
+        if not fields:
+            QMessageBox.information(self, "索引", "当前表没有可作为索引键的字段")
+            return
+        dialog = IndexDialog(fields, None, [tag.name for tag in self._index_tags], self)
+        if dialog.exec_() != dialog.Accepted:
+            return
+        spec = dialog.spec()
+        if not spec:
+            return
+        specs, unsupported = self._collect_index_specs()
+        self._save_index_specs(specs + [spec], unsupported)
+
+    def _edit_index(self) -> None:
+        """
+        编辑选中的索引标签（复合表达式与降序索引不支持编辑）。
+
+        @author user-lwl
+        @Date 2026-12-24 12:06
+        """
+        if not self.table or not self.current_path:
+            return
+        if not self.table.writable:
+            QMessageBox.information(self, "索引", "当前文件为只读，无法修改索引")
+            return
+        tag = self._selected_index_tag()
+        if tag is None:
+            QMessageBox.information(self, "索引", "请先在列表中选择一个索引")
+            return
+        spec = spec_from_tag(tag)
+        if spec is None:
+            QMessageBox.information(
+                self, "索引",
+                f"索引「{tag.name}」使用了复合表达式、多字段键或降序，"
+                "本编辑器暂不支持修改。\n\n"
+                f"键表达式：{tag.key_expr or '（空）'}\n\n"
+                "如需调整，可在 VFP 中重建该索引后再编辑。")
+            return
+        fields = self._indexable_fields()
+        others = [item.name for item in self._index_tags
+                  if item.name.upper() != tag.name.upper()]
+        dialog = IndexDialog(fields, spec, others, self)
+        if dialog.exec_() != dialog.Accepted:
+            return
+        edited = dialog.spec()
+        if not edited:
+            return
+        # 按原顺序替换同名索引，其余标签保持原样
+        new_specs: list[CdxIndexSpec] = []
+        unsupported: list[CdxTag] = []
+        for item in self._index_tags:
+            if item.name.upper() == tag.name.upper():
+                new_specs.append(edited)
+                continue
+            item_spec = spec_from_tag(item)
+            if item_spec:
+                new_specs.append(item_spec)
+            else:
+                unsupported.append(item)
+        self._save_index_specs(new_specs, unsupported)
+
+    def _delete_index(self) -> None:
+        """
+        删除选中的索引标签；删除最后一个索引时连同 .cdx 文件一起移除。
+
+        @author user-lwl
+        @Date 2026-12-24 12:08
+        """
+        if not self.table or not self.current_path:
+            return
+        if not self.table.writable:
+            QMessageBox.information(self, "索引", "当前文件为只读，无法修改索引")
+            return
+        tag = self._selected_index_tag()
+        if tag is None:
+            QMessageBox.information(self, "索引", "请先在列表中选择一个索引")
+            return
+        if len(self._index_tags) <= 1:
+            answer = QMessageBox.question(
+                self, "删除索引",
+                f"这是最后一个索引「{tag.name}」。\n\n"
+                "删除后索引文件（.cdx）会被移除，原文件自动备份为 .cdx.bak；"
+                "表数据不受影响。\n\n是否继续？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer != QMessageBox.Yes:
+                return
+            try:
+                delete_cdx(self.current_path)
+            except CdxError as exc:
+                QMessageBox.critical(self, "删除索引失败", str(exc))
+                return
+            self._refresh_index_tab()
+            self.statusBar().showMessage("已删除索引文件（原文件备份为 .cdx.bak）", 8000)
+            QMessageBox.information(
+                self, "删除索引",
+                "索引文件已删除。\n\n原文件已备份为 .cdx.bak，表数据未做任何改动。")
+            return
+
+        answer = QMessageBox.question(
+            self, "删除索引",
+            f"确定删除索引「{tag.name}」？\n\n"
+            "索引文件会按剩余索引重建，原文件自动备份为 .cdx.bak；表数据不受影响。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        specs, unsupported = self._collect_index_specs()
+        remaining = [spec for spec in specs if spec.name.upper() != tag.name.upper()]
+        still_unsupported = [item for item in unsupported
+                             if item.name.upper() != tag.name.upper()]
+        self._save_index_specs(remaining, still_unsupported, action="删除")
+
+    def _rebuild_index(self) -> None:
+        """
+        按当前数据重建全部索引（数据改动后索引需要刷新时使用）。
+
+        @author user-lwl
+        @Date 2026-12-24 12:10
+        """
+        if not self.table or not self.current_path:
+            return
+        if not self.table.writable:
+            QMessageBox.information(self, "索引", "当前文件为只读，无法重建索引")
+            return
+        if not self._index_tags:
+            QMessageBox.information(self, "索引", "当前文件没有索引，请先新建索引")
+            return
+        specs, unsupported = self._collect_index_specs()
+        if not specs:
+            QMessageBox.information(
+                self, "索引",
+                "现有索引都使用了复合表达式或降序，本编辑器无法重建，"
+                "请在 VFP 中使用 REINDEX 重建。")
+            return
+        self._save_index_specs(specs, unsupported, action="重建")
+
+    def _save_index_specs(self, specs: list[CdxIndexSpec],
+                          unsupported: list[CdxTag], action: str = "保存") -> None:
+        """
+        按索引定义重建 .cdx 文件，并在无法保留复杂索引时先征求确认。
+
+        写入成功后会弹出结果提示（索引数量、条目数、耗时），避免用户点了按钮
+        却不知道是否成功。
+
+        @param specs 需要写入的索引定义
+        @param unsupported 无法还原 / 重建的既有索引标签
+        @param action 操作名称（保存 / 重建 / 删除），用于结果提示文案
+        @author user-lwl
+        @Date 2026-12-24 12:12
+        """
+        if not self.current_path:
+            return
+        if unsupported:
+            names = "、".join(tag.name for tag in unsupported)
+            answer = QMessageBox.question(
+                self, "重建索引",
+                f"以下索引使用了复合表达式或多字段键，本编辑器无法重建：\n{names}\n\n"
+                "继续保存会移除这些索引（原 .cdx 自动备份为 .cdx.bak）。\n\n是否继续？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer != QMessageBox.Yes:
+                return
+        had_index = find_cdx(self.current_path) is not None
+        started = time.perf_counter()
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            target = build_cdx(self.current_path, specs)
+        except (CdxError, OSError) as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "索引保存失败",
+                                 f"{exc}\n\n索引文件未被修改，表数据不受影响。")
+            return
+        elapsed = (time.perf_counter() - started) * 1000
+        QApplication.restoreOverrideCursor()
+        self._refresh_index_tab()
+        total_entries = sum(tag.entry_count for tag in self._index_tags)
+        self.statusBar().showMessage(
+            f"{action}索引完成：{len(specs)} 个索引，共 {total_entries} 条条目", 8000)
+        headline = {
+            "重建": "索引重建完成。",
+            "删除": "索引已删除，剩余索引已重新生成。",
+        }.get(action, "索引已保存。")
+        backup_text = "原索引文件已备份为 .cdx.bak。" if had_index else ""
+        QMessageBox.information(
+            self, f"{action}索引",
+            f"{headline}\n\n"
+            f"索引文件：{os.path.basename(target)}\n"
+            f"索引数量：{len(specs)} 个\n"
+            f"索引条目：{total_entries} 条\n"
+            f"耗时：{elapsed:.0f} 毫秒\n\n"
+            f"{backup_text}表数据未做任何改动。")
+
     def _update_actions_state(self) -> None:
         """
         根据是否打开文件启用/禁用相关操作。
@@ -1208,6 +1642,8 @@ class MainWindow(QMainWindow):
                        self.struct_up_btn, self.struct_down_btn,
                        self.struct_reset_btn, self.struct_save_btn):
             widget.setEnabled(editable)
+        # 索引页：只读文件只能查看，不能新建 / 重建索引
+        self._update_index_buttons()
 
     def _size_text(self, size: int) -> str:
         """
@@ -1726,10 +2162,12 @@ class MainWindow(QMainWindow):
         self.model.set_table(self.table)
         self._refresh_header()
         self._refresh_structure_tab()
+        self._refresh_index_tab()
         self._update_actions_state()
         self._refresh_sql_candidates()
         self.bridge_dirty = True
-        self.statusBar().showMessage("表结构已保存，原文件已备份为 .bak", 8000)
+        self.statusBar().showMessage(
+            "表结构已保存，原文件已备份为 .bak；如存在索引请在「索引」页重建", 8000)
 
     def create_new_table(self) -> None:
         """

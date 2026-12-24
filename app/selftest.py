@@ -3,7 +3,8 @@
 无界面自检模块（打包后验证用）。
 
 运行方式：DbfEditor.exe --selftest
-自检内容：DBF 建库/读写/备注、SQL 查询与回写、多种格式导出、结构重建。
+自检内容：DBF 建库/读写/备注、SQL 查询与回写、多种格式导出、结构重建、
+复合索引（.cdx）的建立与删除。
 全部通过时返回 0，任意一项失败返回 1，便于自动化验证 exe 是否可用。
 
 @author user-lwl
@@ -82,6 +83,13 @@ def run_selftest() -> int:
     @author user-lwl
     @Date 2026-12-14 18:54
     """
+    from .cdx_engine import (
+        CdxIndexSpec,
+        build_cdx,
+        delete_cdx,
+        find_cdx,
+        read_tags,
+    )
     from .dbf_engine import DbfField, DbfTable, create_table
     from .exporter import export_data
     from .sql_bridge import SqlBridge
@@ -151,6 +159,25 @@ def run_selftest() -> int:
             table.rebuild([DbfField("CODE", "C", 10, 0), DbfField("NAME", "C", 30, 0)])
             _check(len(table.fields) == 2 and table.record_count == 3,
                    "表结构重建正常", failures)
+
+            # 复合索引：建立后可回读标签，删除后 DBF 头标志位与文件同步清除
+            cdx = build_cdx(path, [
+                CdxIndexSpec("BYNAME", "NAME"),
+                CdxIndexSpec("BYCODE", "CODE", unique=True),
+            ])
+            tags = read_tags(cdx)
+            _check(len(tags) == 2 and all(tag.entry_count == 3 for tag in tags),
+                   "复合索引生成与读取正常", failures)
+            with open(path, "rb") as handle:
+                handle.seek(28)
+                flag = handle.read(1)[0]
+            _check(flag & 0x01 == 0x01, "DBF 头结构索引标志已置位", failures)
+            _check(delete_cdx(path) and find_cdx(path) is None,
+                   "索引删除正常", failures)
+            with open(path, "rb") as handle:
+                handle.seek(28)
+                flag = handle.read(1)[0]
+            _check(flag & 0x01 == 0x00, "删除索引后 DBF 头标志已清除", failures)
     except Exception as exc:  # 自检过程中任何异常都视为失败
         line = f"[异常] {exc}"
         _emit(line)

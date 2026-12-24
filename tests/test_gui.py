@@ -31,6 +31,7 @@ from PyQt5.QtGui import QMouseEvent, QTextCursor  # noqa: E402
 from PyQt5.QtWidgets import (  # noqa: E402
     QAbstractButton,
     QApplication,
+    QDialog,
     QMessageBox,
     QPushButton,
     QShortcut,
@@ -38,8 +39,9 @@ from PyQt5.QtWidgets import (  # noqa: E402
 )
 
 from app import registry_assoc  # noqa: E402
+from app.cdx_engine import CdxIndexSpec  # noqa: E402
 from app.dbf_engine import DbfField, DbfTable, create_table  # noqa: E402
-from app.ui.dialogs import ExportDialog, MemoDialog, ToolsDialog  # noqa: E402
+from app.ui.dialogs import ExportDialog, IndexDialog, MemoDialog, ToolsDialog  # noqa: E402
 from app.ui.main_window import MainWindow  # noqa: E402
 from app.ui.model import DbfTableModel  # noqa: E402
 
@@ -386,6 +388,150 @@ class GuiSmokeTest(unittest.TestCase):
             self.assertEqual(window.model.data(index, Qt.DisplayRole), "NULL")
             self.assertIsNotNone(window.model.data(index, Qt.FontRole))
             self.assertIsNotNone(window.model.data(index, Qt.ForegroundRole))
+        finally:
+            window.close()
+
+    @patch("app.ui.main_window.QMessageBox.information")
+    def test_index_tab_create_and_delete(self, info_mock) -> None:
+        """
+        索引页：空状态提示、重建索引、表格展示与删除（含删除最后一个索引）。
+
+        索引写入成功后必须弹出结果提示，避免用户不知道是否成功。
+
+        @author user-lwl
+        @Date 2026-12-24 13:10
+        """
+        window = MainWindow()
+        try:
+            window.open_file(self.path)
+            window.tabs.setCurrentIndex(3)
+            self.assertIn("没有索引文件", window.index_title.text())
+            self.assertEqual(window.index_table.rowCount(), 0)
+            self.assertFalse(window.index_edit_btn.isEnabled())
+
+            cdx_path = os.path.join(self.tmp, "demo.cdx")
+            with patch("app.ui.main_window.QMessageBox.question",
+                       return_value=QMessageBox.Yes):
+                window._save_index_specs([CdxIndexSpec("BYNAME", "NAME"),
+                                          CdxIndexSpec("BYCODE", "CODE", unique=True)],
+                                         [])
+            self.assertTrue(os.path.exists(cdx_path))
+            self.assertEqual(window.index_table.rowCount(), 2)
+            self.assertIn("2 个索引标签", window.index_title.text())
+            # 表格按索引名排序，依次展示索引名、表达式、顺序、唯一与条目数
+            self.assertEqual(window.index_table.item(0, 0).text(), "BYCODE")
+            self.assertEqual(window.index_table.item(0, 1).text(), "CODE")
+            self.assertEqual(window.index_table.item(0, 2).text(), "升序")
+            self.assertEqual(window.index_table.item(0, 3).text(), "是")
+            self.assertEqual(window.index_table.item(0, 4).text(), "20")
+            self.assertEqual(window.index_table.item(1, 4).text(), "20")
+            self.assertTrue(window.index_edit_btn.isEnabled())
+
+            # 「新建索引」按钮走对话框：用假对话框返回定义，验证界面装配与重建
+            class _FakeDialog:
+                """替代真实对话框，固定返回预设的索引定义。"""
+
+                Accepted = QDialog.Accepted
+                next_spec: CdxIndexSpec | None = None
+
+                def __init__(self, *args, **kwargs) -> None:
+                    pass
+
+                def exec_(self) -> int:
+                    return QDialog.Accepted
+
+                def spec(self):
+                    return _FakeDialog.next_spec
+
+            _FakeDialog.next_spec = CdxIndexSpec("BYAMT", "AMT", skip_empty=True)
+            with patch("app.ui.main_window.IndexDialog", _FakeDialog):
+                window._new_index()
+            self.assertEqual(window.index_table.rowCount(), 3)
+            names = [window.index_table.item(row, 0).text() for row in range(3)]
+            self.assertEqual(names, ["BYAMT", "BYCODE", "BYNAME"])
+            # 忽略空值的索引条目数（AMT 中唯一的 0 值记录被排除）
+            self.assertEqual(window.index_table.item(0, 4).text(), "19")
+
+            # 编辑选中的索引：改为唯一索引后重建
+            window.index_table.setCurrentCell(0, 0)
+            _FakeDialog.next_spec = CdxIndexSpec("BYAMT", "AMT", unique=True)
+            with patch("app.ui.main_window.IndexDialog", _FakeDialog):
+                window._edit_index()
+            self.assertEqual(window.index_table.item(0, 3).text(), "是")
+
+            # 重建索引：按当前数据整体刷新，标签数量不变
+            with patch("app.ui.main_window.QMessageBox.question",
+                       return_value=QMessageBox.Yes):
+                window._rebuild_index()
+            self.assertEqual(window.index_table.rowCount(), 3)
+
+            # 每次写入索引都应给出结果提示；重建的提示要包含数量与条目数
+            titles = [call[0][1] for call in info_mock.call_args_list]
+            self.assertIn("保存索引", titles)
+            self.assertIn("重建索引", titles)
+            rebuild_call = next(call for call in info_mock.call_args_list
+                                if call[0][1] == "重建索引")
+            rebuild_text = rebuild_call[0][2]
+            self.assertIn("索引重建完成", rebuild_text)
+            self.assertIn("索引数量：3 个", rebuild_text)
+            self.assertIn("索引条目：", rebuild_text)
+            self.assertIn("耗时：", rebuild_text)
+
+            # 逐个删除：前两次保留文件，最后一次连同 .cdx 一起移除
+            for expected in (2, 1):
+                window.index_table.setCurrentCell(0, 0)
+                with patch("app.ui.main_window.QMessageBox.question",
+                           return_value=QMessageBox.Yes):
+                    window._delete_index()
+                self.assertEqual(window.index_table.rowCount(), expected)
+                self.assertTrue(os.path.exists(cdx_path))
+
+            window.index_table.setCurrentCell(0, 0)
+            with patch("app.ui.main_window.QMessageBox.question",
+                       return_value=QMessageBox.Yes):
+                window._delete_index()
+            self.assertEqual(window.index_table.rowCount(), 0)
+            self.assertFalse(os.path.exists(cdx_path))
+            self.assertTrue(os.path.exists(cdx_path + ".bak"))
+            self.assertIn("没有索引文件", window.index_title.text())
+        finally:
+            window.close()
+
+    def test_index_dialog_validation(self) -> None:
+        """
+        索引对话框：索引名规范化、重名校验与「忽略大小写」仅对字符字段可用。
+
+        @author user-lwl
+        @Date 2026-12-24 13:12
+        """
+        window = MainWindow()
+        try:
+            window.open_file(self.path)
+            dialog = IndexDialog(window.table.fields, None, ["BYNAME"], window)
+            dialog.name_edit.setText(" byname ")
+            with patch("app.ui.dialogs.QMessageBox.warning"):
+                dialog.accept()
+            self.assertIsNone(dialog.spec())
+
+            dialog.name_edit.setText("bycode")
+            dialog.accept()
+            self.assertIsNotNone(dialog.spec())
+            self.assertEqual(dialog.spec().name, "BYCODE")
+            self.assertEqual(dialog.spec().field, "CODE")
+            self.assertTrue(dialog.upper_check.isEnabled())
+
+            # 数值字段不提供「忽略大小写」
+            dialog.field_combo.setCurrentIndex(dialog.field_combo.findData("AMT"))
+            self.assertFalse(dialog.upper_check.isEnabled())
+            self.assertFalse(dialog.upper_check.isChecked())
+            dialog.unique_check.setChecked(True)
+            dialog.skip_check.setChecked(True)
+            dialog.accept()
+            spec = dialog.spec()
+            self.assertEqual(spec.key_expr, "AMT")
+            self.assertEqual(spec.filter_expr, "NOT EMPTY(AMT)")
+            self.assertTrue(spec.unique)
+            dialog.close()
         finally:
             window.close()
 

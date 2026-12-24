@@ -34,6 +34,12 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from ..cdx_engine import (
+    INDEXABLE_TYPES,
+    CdxError,
+    CdxIndexSpec,
+    validate_tag_name,
+)
 from ..dbf_engine import (
     CREATABLE_TYPES,
     FIELD_FLAG_NULLABLE,
@@ -682,7 +688,8 @@ class AboutDialog(QDialog):
 
         text = QLabel(
             "<p style='line-height:160%'>"
-            "<b>功能</b>：数据浏览与编辑、SQL 查询、表结构设计、数据导出、.dbf 默认打开方式。<br>"
+            "<b>功能</b>：数据浏览与编辑、SQL 查询、表结构设计、索引（.cdx）管理、"
+            "数据导出、.dbf 默认打开方式。<br>"
             "<b>格式</b>：dBASE III / dBASE IV / FoxPro 2.x / Visual FoxPro（含 .dbt/.fpt 备注）。<br>"
             "<b>驱动</b>：内置原生 DBF 引擎，<b>无需安装 VFPODBC 或任何 ODBC 驱动</b>，"
             "在未安装 Visual FoxPro 的电脑上同样可用。<br>"
@@ -916,3 +923,211 @@ class ToolsDialog(QDialog):
             f"已安装到：\n{destination}\n\n"
             "已创建快捷方式，并登记到「打开方式」列表；默认打开方式未改动。"
         )
+
+
+class IndexDialog(QDialog):
+    """
+    索引标签的新建 / 编辑对话框。
+
+    VFP 原生的索引设置需要理解 INDEX ON、TAG、FOR、UNIQUE 等命令，这里简化为
+    「索引名 + 排序字段 + 忽略大小写 + 唯一 + 忽略空值」，表达式由程序自动生成
+    并在对话框中实时预览（例如 UPPER(NAME)），普通用户无需书写任何表达式。
+
+    @author user-lwl
+    @Date 2026-12-24 11:10
+    """
+
+    def __init__(self, fields: list[DbfField], spec: CdxIndexSpec | None = None,
+                 existing_names: list[str] | None = None, parent=None) -> None:
+        """
+        初始化索引编辑对话框。
+
+        @param fields 当前表的字段列表（仅展示可建立索引的类型）
+        @param spec 待编辑的索引定义，None 表示新建
+        @param existing_names 已占用的索引名（编辑时应排除自身）
+        @param parent 父窗口
+        @author user-lwl
+        @Date 2026-12-24 11:12
+        """
+        super().__init__(parent)
+        self._fields = [field for field in fields if field.type in INDEXABLE_TYPES]
+        self._existing = list(existing_names or [])
+        self._result: CdxIndexSpec | None = None
+
+        self.setWindowTitle("编辑索引" if spec else "新建索引")
+        self.resize(scaled(480), scaled(330))
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(scaled(18), scaled(16), scaled(18), scaled(12))
+        layout.setSpacing(10)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+
+        self.name_edit = QLineEdit(spec.name if spec else "")
+        self.name_edit.setMaxLength(10)
+        self.name_edit.setPlaceholderText("如 BYNAME（字母、数字、下划线，最多 10 位）")
+        self.name_edit.editingFinished.connect(self._normalize_name)
+        form.addRow("索引名", self.name_edit)
+
+        self.field_combo = QComboBox()
+        for field in self._fields:
+            self.field_combo.addItem(
+                f"{field.name}（{INDEXABLE_TYPES[field.type]} {field.type}）", field.name)
+        if spec:
+            index = self.field_combo.findData(spec.field.upper())
+            if index >= 0:
+                self.field_combo.setCurrentIndex(index)
+        self.field_combo.currentIndexChanged.connect(self._on_field_changed)
+        form.addRow("排序字段", self.field_combo)
+
+        self.upper_check = QCheckBox("忽略大小写（键按 UPPER(字段) 生成）")
+        self.upper_check.setToolTip("字符型字段才可用；勾选后「abc」与「ABC」视为同一个键")
+        form.addRow("忽略大小写", self.upper_check)
+
+        self.unique_check = QCheckBox("唯一索引（相同值只保留第一条记录）")
+        self.unique_check.setToolTip("对应 VFP 的 UNIQUE：重复值仅保留记录号最小的一条")
+        form.addRow("唯一", self.unique_check)
+
+        self.skip_check = QCheckBox("忽略空值（对应 VFP 的 FOR NOT EMPTY(字段)）")
+        self.skip_check.setToolTip("空字符、数值 0、空日期、未填写的逻辑值不会进入索引")
+        form.addRow("忽略空值", self.skip_check)
+
+        layout.addLayout(form)
+
+        self.preview = QLabel("")
+        self.preview.setProperty("role", "hint")
+        self.preview.setWordWrap(True)
+        layout.addWidget(self.preview)
+
+        tip = QLabel("提示：保存后会重建该表的结构复合索引（.cdx），原索引自动备份为 "
+                     ".cdx.bak；索引只影响查询速度与排序，不会改动表里的数据。")
+        tip.setProperty("role", "hint")
+        tip.setWordWrap(True)
+        layout.addWidget(tip)
+        layout.addStretch(1)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("确定")
+        buttons.button(QDialogButtonBox.Ok).setProperty("accent", True)
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        if spec:
+            self.upper_check.setChecked(spec.upper)
+            self.unique_check.setChecked(spec.unique)
+            self.skip_check.setChecked(spec.skip_empty)
+        if not self._fields:
+            self.field_combo.setEnabled(False)
+            buttons.button(QDialogButtonBox.Ok).setEnabled(False)
+        self._on_field_changed()
+
+    # -------------------------------------------------- 交互
+    def _normalize_name(self) -> None:
+        """
+        索引名统一转为大写（VFP 标签名不区分大小写）。
+
+        @author user-lwl
+        @Date 2026-12-24 11:14
+        """
+        self.name_edit.setText(self.name_edit.text().strip().upper())
+        self._refresh_preview()
+
+    def _on_field_changed(self, _index: int = -1) -> None:
+        """
+        切换排序字段时同步「忽略大小写」可用状态并刷新预览。
+
+        @param _index 下拉框序号（未使用）
+        @author user-lwl
+        @Date 2026-12-24 11:16
+        """
+        field = self._current_field()
+        char_field = bool(field and field.type in {"C", "V"})
+        self.upper_check.setEnabled(char_field)
+        if not char_field:
+            self.upper_check.setChecked(False)
+        self._refresh_preview()
+
+    def _refresh_preview(self) -> None:
+        """
+        刷新表达式预览文字。
+
+        @author user-lwl
+        @Date 2026-12-24 11:18
+        """
+        field = self._current_field()
+        if not field:
+            self.preview.setText("当前表没有可作为索引键的字段")
+            return
+        name = self.name_edit.text().strip().upper() or "（未命名）"
+        key_text = f"UPPER({field.name})" if self.upper_check.isChecked() else field.name
+        extra = []
+        if self.unique_check.isChecked():
+            extra.append("唯一")
+        if self.skip_check.isChecked():
+            extra.append("忽略空值")
+        suffix = f"（{' · '.join(extra)}）" if extra else ""
+        self.preview.setText(f"预览：TAG {name} ON {key_text}{suffix}")
+
+    def _current_field(self) -> DbfField | None:
+        """
+        当前选中的字段定义。
+
+        @return 字段对象，无可用字段时返回 None
+        @author user-lwl
+        @Date 2026-12-24 11:20
+        """
+        name = self.field_combo.currentData()
+        if not name:
+            return None
+        for field in self._fields:
+            if field.name.upper() == str(name).upper():
+                return field
+        return None
+
+    def _collect(self) -> CdxIndexSpec:
+        """
+        收集并校验对话框内容。
+
+        @return 索引定义
+        @raise CdxError 校验失败时抛出
+        @author user-lwl
+        @Date 2026-12-24 11:22
+        """
+        field = self._current_field()
+        if not field:
+            raise CdxError("当前表没有可作为索引键的字段")
+        name = validate_tag_name(self.name_edit.text(), self._existing)
+        return CdxIndexSpec(
+            name=name,
+            field=field.name.upper(),
+            upper=self.upper_check.isChecked() and self.upper_check.isEnabled(),
+            unique=self.unique_check.isChecked(),
+            skip_empty=self.skip_check.isChecked(),
+        )
+
+    def accept(self) -> None:
+        """
+        点击「确定」时先校验，校验通过后关闭对话框。
+
+        @author user-lwl
+        @Date 2026-12-24 11:24
+        """
+        try:
+            self._result = self._collect()
+        except CdxError as exc:
+            QMessageBox.warning(self, "索引设置", str(exc))
+            return
+        super().accept()
+
+    def spec(self) -> CdxIndexSpec | None:
+        """
+        返回校验通过后的索引定义。
+
+        @return 索引定义，取消时为 None
+        @author user-lwl
+        @Date 2026-12-24 11:26
+        """
+        return self._result

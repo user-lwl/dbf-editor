@@ -11,6 +11,9 @@
 - SQL 查询：内置 SQLite 内存库，支持多表 JOIN；语法高亮与关键字、表名、字段名自动补全；
   UPDATE / INSERT / DELETE 自动回写 DBF
 - 编码识别：按文件头语言驱动结合内容探测识别 GBK、UTF-8、Big5 等编码，可手动切换
+- 索引管理：新增「索引」页，可视化查看与编辑 Visual FoxPro 复合索引（.cdx），
+  用「字段 + 忽略大小写 + 唯一 + 忽略空值」代替 INDEX ON / TAG / FOR 语句，
+  重建前自动备份原索引，数据比索引新时给出过期提示
 - 导出：CSV（UTF-8 / GBK）、Excel、SQL 插入脚本，以及
   dBASE II/FoxBASE+、dBASE III、dBASE IV、FoxPro 2.x、Visual FoxPro 3.0 多版本 DBF
 - 界面自适应：按屏幕分辨率与缩放比例调整布局，高 DPI 下字体、图标与箭头保持清晰
@@ -42,7 +45,7 @@ python -m PyInstaller --noconfirm DbfEditor.spec
 ## 测试
 
 ```bash
-python -m unittest tests.test_engine tests.test_gui tests.test_style
+python -m unittest tests.test_engine tests.test_cdx tests.test_gui tests.test_style
 python main.py --selftest
 dist/DbfEditor.exe --selftest
 ```
@@ -58,7 +61,11 @@ dist/DbfEditor.exe --selftest
 - SQL 页按 F5 执行全部语句、F6 只执行选中片段（Ctrl+Enter 同样执行）
 - SQL 页会自动把当前目录下所有 .dbf 载入内存库，可直接写 JOIN 做跨表查询
 - 表结构页可直接修改字段定义，勾选「可空」后由隐藏字段 `_NULLFLAGS` 维护空值位图
-- 结构变更、打包等写操作都会先把原文件备份为 `.bak`
+- 索引页列出当前 .cdx 中的全部索引标签；双击修改，或新建 / 删除 / 重建；
+  保存时整体重建索引文件，原文件备份为 `.cdx.bak`，并同步 DBF 头的结构索引标志；
+  复合表达式、多字段键与降序索引只做展示（编辑器暂不支持修改）
+- 结构变更、打包等写操作都会先把原文件备份为 `.bak`；数据改动后索引会标记为可能过期，
+  可在索引页点「重建索引」刷新
 - 导出支持 CSV、Excel、SQL 插入脚本，以及 dBASE II/FoxBASE+、dBASE III、
   dBASE IV、FoxPro 2.x、Visual FoxPro 3.0 多版本 DBF（含 FoxPro/VFP 备注版本），
   导出对话框默认选择 dBASE III，DBF 版本置于格式列表最前
@@ -70,6 +77,7 @@ dist/DbfEditor.exe --selftest
 ```
 app/
   dbf_engine.py     原生 DBF 读写引擎
+  cdx_engine.py     复合索引（.cdx）读写引擎
   codepages.py      编码识别与转换
   sql_bridge.py     DBF 与 SQLite 查询桥
   exporter.py       导出（CSV / XLSX / SQL / DBF）
@@ -86,7 +94,7 @@ LICENSE             GPLv3 许可证
 ## 说明
 
 - 作者：user-lwl
-- 主页：https://www.user-lwl.cn/
+- 个人主页（user-lwl 的代码小窝）：https://www.user-lwl.cn/
 - GitHub：https://github.com/user-lwl
 
 ## 许可证
@@ -101,7 +109,22 @@ Copyright © 2026 user-lwl
 
 ## 版本与更新日志
 
-当前版本：**V2.1.2**
+当前版本：**V2.2.0**
+
+### V2.2.0
+
+- 新增「索引」页：可视化查看与编辑 Visual FoxPro 复合索引（.cdx），
+  支持新建、编辑、删除与重建索引，界面交互按普通用户习惯简化，
+  无需书写 INDEX ON / TAG / FOR 语句
+- 索引用「字段 + 忽略大小写 + 唯一 + 忽略空值」描述，自动生成键表达式与筛选条件，
+  覆盖字符、数值、浮点、整型、日期、逻辑、日期时间字段
+- 索引文件按 VFP 磁盘格式整体重建（B+ 树、前缀压缩、机器排序规则），
+  写入前自动备份为 `.cdx.bak`，并同步 DBF 头第 28 字节的结构索引标志
+- 数据比索引新时，索引页提示「可能已过期」，可一键重建；复合表达式、多字段键与
+  降序索引只做展示，重建前会明确提示将被移除
+- 新建、编辑、删除、重建索引成功后都会弹出结果提示（索引数量、条目数、耗时），
+  不再只有状态栏文字，避免用户不清楚是否成功
+- 自检与单元测试补充索引相关内容（生成、回读、删除、标志位、定义还原、界面反馈）
 
 ### V2.1.2
 
